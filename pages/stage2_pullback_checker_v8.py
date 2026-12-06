@@ -1,16 +1,32 @@
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import json
+import math
 import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
 
+try:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    HAS_PLOTLY = True
+except ImportError:
+    HAS_PLOTLY = False
+
+try:
+    import altair as alt
+
+    HAS_ALTAIR = True
+except ImportError:
+    HAS_ALTAIR = False
+
 
 @dataclass
 class CheckerConfig:
-    """第2ステージ押し目チェッカー（ステージ理論準拠・ベンチマーク自動判定・高値圏圧縮・売り抜け精度向上・初心者ステータス対応版）の設定値"""
+    """第2ステージ押し目チェッカー（v9：ステージ判定厳格化・RR比・日本株注文目安・視認性改善チャート版）の設定値"""
     box_lookback: int = 35                # ボックス・谷線/山線算出の参照期間（営業日）
     valley_tolerance_pct: float = 5.0     # 谷線からの許容乖離率（%）
     near_pullback_pct: float = 8.0        # 「押し目に近い」とみなす谷線乖離上限（%）
@@ -49,7 +65,6 @@ ALL_US_SECTORS: List[str] = [
     "XLU（公益事業）",
 ]
 
-# 米国各セクターの代表ETF（セクター全体の第2ステージ判定用）
 US_SECTOR_ETF_MAP: Dict[str, str] = {
     "XLK（テクノロジー・IT）": "XLK",
     "XLP（生活必需品）": "XLP",
@@ -64,7 +79,6 @@ US_SECTOR_ETF_MAP: Dict[str, str] = {
     "XLU（公益事業）": "XLU",
 }
 
-# 日本株主要セクター一覧（東証業種を初心者向けに整理した全12区分）
 ALL_JP_SECTORS: List[str] = [
     "電機・精密・半導体",
     "自動車・輸送機器",
@@ -80,7 +94,6 @@ ALL_JP_SECTORS: List[str] = [
     "電力・ガス・エネルギー",
 ]
 
-# 日本各セクターの代表ベンチマークETF/中核銘柄（セクター全体の第2ステージ判定用）
 JP_SECTOR_PROXY_MAP: Dict[str, List[str]] = {
     "電機・精密・半導体": ["1613.T", "6758.T", "8035.T"],
     "自動車・輸送機器": ["1622.T", "7203.T", "7267.T"],
@@ -96,7 +109,6 @@ JP_SECTOR_PROXY_MAP: Dict[str, List[str]] = {
     "電力・ガス・エネルギー": ["1618.T", "1627.T", "5020.T"],
 }
 
-# セクターETF判定用セット（ETFは個別株より値動きが穏やかなため52週安値基準を専用設定）
 SECTOR_ETF_TICKERS = set(US_SECTOR_ETF_MAP.values()) | {
     "1613.T", "1622.T", "1626.T", "1617.T", "1621.T", "1615.T",
     "1629.T", "1624.T", "1620.T", "1633.T", "1618.T", "1627.T",
@@ -131,7 +143,6 @@ JP_SECTOR_MAP: Dict[str, str] = {
     "Utilities": "電力・ガス・エネルギー",
 }
 
-# 米国全11セクターETFの代表構成銘柄と概算ウェイト（%）
 US_ETF_HOLDINGS: Dict[str, Dict[str, Tuple[str, str, float]]] = {
     "XLK（テクノロジー・IT）": {
         "AAPL": ("アップル", "XLK（テクノロジー・IT）", 21.5),
@@ -269,7 +280,6 @@ US_ETF_HOLDINGS: Dict[str, Dict[str, Tuple[str, str, float]]] = {
     },
 }
 
-# 日本主要銘柄の内蔵辞書（全12セクター対応）
 JP_STOCK_MASTER: Dict[str, Tuple[str, str, float]] = {
     "7974.T": ("任天堂", "ゲーム・エンタメ・メディア", 22.0),
     "9697.T": ("カプコン", "ゲーム・エンタメ・メディア", 8.5),
@@ -328,6 +338,24 @@ for _sec_label, _stocks in US_ETF_HOLDINGS.items():
         FLAT_US_HOLDINGS[_tk] = _meta
 
 
+def format_price(value: float, market: str, order_round: Optional[str] = None) -> str:
+    """
+    市場ごとの価格表示フォーマット。
+    日本株で order_round="floor" を指定すると、実注文向けに1円未満を安全側へ切り捨てた整数円を返す。
+    """
+    if value is None or np.isnan(value):
+        return "N/A"
+    if market == "日本株":
+        if order_round == "floor":
+            return f"{int(math.floor(value)):,}円"
+        if order_round == "ceil":
+            return f"{int(math.ceil(value)):,}円"
+        return f"{value:,.1f}円" if abs(value - round(value)) >= 0.05 else f"{int(round(value)):,}円"
+    if market == "米国株":
+        return f"${value:,.2f}"
+    return f"{value:,.2f}"
+
+
 def normalize_ohlcv_df(df: pd.DataFrame, ticker: Optional[str] = None) -> pd.DataFrame:
     """yfinanceのバージョン差異（MultiIndexの並び順など）を吸収して標準OHLCVデータフレームに整形する"""
     if df is None or df.empty:
@@ -348,7 +376,6 @@ def normalize_ohlcv_df(df: pd.DataFrame, ticker: Optional[str] = None) -> pd.Dat
         elif len(lvl1 & price_cols) >= 3:
             out.columns = out.columns.get_level_values(1)
 
-    # 重複列がある場合は先頭列を採用
     if out.columns.duplicated().any():
         out = out.loc[:, ~out.columns.duplicated()]
 
@@ -360,7 +387,6 @@ def normalize_ohlcv_df(df: pd.DataFrame, ticker: Optional[str] = None) -> pd.Dat
 
 
 def get_sector_tickers(market: str, sector: str) -> List[str]:
-    """指定された市場とセクターに属する代表ティッカー一覧を返す"""
     if market == "米国株":
         holdings = US_ETF_HOLDINGS.get(sector, {})
         return list(holdings.keys())
@@ -370,7 +396,6 @@ def get_sector_tickers(market: str, sector: str) -> List[str]:
 
 
 def detect_market(ticker: str) -> str:
-    """ティッカーから市場区分（日本株 / 米国株 / その他）を判定"""
     t = ticker.strip().upper()
     if t.endswith(".T"):
         return "日本株"
@@ -380,7 +405,6 @@ def detect_market(ticker: str) -> str:
 
 
 def resolve_benchmark_auto(ticker: str, override_bench: str = "") -> Tuple[str, str]:
-    """銘柄ティッカーから比較ベンチマーク（指数）を自動判定する"""
     manual = override_bench.strip().upper()
     if manual:
         return manual, f"{manual}（手動指定）"
@@ -402,11 +426,9 @@ def resolve_benchmark_auto(ticker: str, override_bench: str = "") -> Tuple[str, 
 
 
 def fetch_ticker_metadata(ticker: str) -> Dict:
-    """銘柄名・市場区分・セクター・セクター内重要度(%)を取得する"""
     t = ticker.strip().upper()
     market = detect_market(t)
 
-    # セクターETF自体の判定
     for sec_name, etf_tk in US_SECTOR_ETF_MAP.items():
         if t == etf_tk:
             return {
@@ -414,7 +436,7 @@ def fetch_ticker_metadata(ticker: str) -> Dict:
                 "market": "米国株",
                 "sector": sec_name,
                 "sector_weight_pct": 100.0,
-                "weight_source": "セクター全体ETF",
+                "weight_source": "米国セクター全体ETF",
                 "market_cap": None,
             }
 
@@ -425,7 +447,7 @@ def fetch_ticker_metadata(ticker: str) -> Dict:
             "market": market,
             "sector": sector,
             "sector_weight_pct": weight_pct,
-            "weight_source": "セクターETF代表構成比目安",
+            "weight_source": "米国セクターETF代表構成比目安",
             "market_cap": None,
         }
 
@@ -436,7 +458,7 @@ def fetch_ticker_metadata(ticker: str) -> Dict:
             "market": market,
             "sector": sector,
             "sector_weight_pct": weight_pct,
-            "weight_source": "業種内代表ウェイト目安",
+            "weight_source": "アプリ内蔵・東証業種内代表ウェイト目安",
             "market_cap": None,
         }
 
@@ -483,16 +505,15 @@ def fetch_ticker_metadata(ticker: str) -> Dict:
 
 
 def format_importance_badge(weight_pct: float) -> str:
-    """セクター内の保有・重要度パーセントを素人でも直感的にわかる表現に変換"""
     if weight_pct >= 99.0:
         return "🌐 100%（セクター全体ETF）"
     if weight_pct >= 15.0:
-        return f"👑 約{weight_pct:.1f}%保有（超主力・セクターの顔）"
+        return f"👑 約{weight_pct:.1f}%（超主力・セクターの顔）"
     if weight_pct >= 8.0:
-        return f"⭐ 約{weight_pct:.1f}%保有（主力・重要銘柄）"
+        return f"⭐ 約{weight_pct:.1f}%（主力・重要銘柄）"
     if weight_pct >= 3.0:
-        return f"📌 約{weight_pct:.1f}%保有（中核銘柄）"
-    return f"🔹 約{weight_pct:.1f}%保有（準主力・分散枠）"
+        return f"📌 約{weight_pct:.1f}%（中核銘柄）"
+    return f"🔹 約{weight_pct:.1f}%（準主力・分散枠）"
 
 
 def calc_sma(series: pd.Series, window: int) -> pd.Series:
@@ -524,7 +545,6 @@ def calc_mfi(df: pd.DataFrame, period: int = 14) -> pd.Series:
     pos_sum = pd.Series(pos_mf, index=df.index).rolling(period, min_periods=period).sum()
     neg_sum = pd.Series(neg_mf, index=df.index).rolling(period, min_periods=period).sum()
 
-    # マイナス資金フローが0（連続上昇）のときに50扱いされないよう正しく100を返す
     mfi = pd.Series(50.0, index=df.index, dtype=float)
     both_valid = pos_sum.notna() & neg_sum.notna()
     only_pos = both_valid & (neg_sum == 0) & (pos_sum > 0)
@@ -553,17 +573,9 @@ def analyze_stage_theory(
     cfg: CheckerConfig = CheckerConfig(),
 ) -> Dict:
     """
-    スタン・ウェインスタインの4ステージ理論（30週線≒150日線）および
-    マーク・ミネルヴィニの第2ステージ・トレンドテンプレートに準拠した精密ステージ判定を行う。
-
-    【第2ステージ定着の7条件】
-      1. 終値 > 150日線 かつ 終値 > 200日線
-      2. 150日線 > 200日線
-      3. 150日線が上向き（約1か月＝20営業日前より上昇：ウェインスタイン30週線基準）
-      4. 200日線が上向き（約1か月＝20営業日前より上昇：ミネルヴィニ基準）
-      5. 50日線 > 150日線 かつ 50日線 > 200日線（中期＞長期の上昇並び順）
-      6. 終値 > 50日線（第2ステージの上昇トレンド維持）
-      7. 52週安値から +25%以上（ETFは+15%以上）かつ 52週高値から -25%以内
+    ウェインスタイン＆ミネルヴィニ理論準拠の精密ステージ判定。
+    ・条件⑤に200日線との比較を明記
+    ・移行期を「直前（6/7条件以上等）」と「移行初期（4〜5/7条件）」に細分化し楽観バイアスを抑制
     """
     close = df["Close"].astype(float)
     high = df["High"].astype(float)
@@ -598,17 +610,15 @@ def analyze_stage_theory(
     s150_slope_pct = _slope_pct(sma150, slope_n)
     s200_slope_pct = _slope_pct(sma200, slope_n)
 
-    # 52週（約252営業日）の高値・安値
     win_52w = min(len(df), 252)
     high_52w = float(high.iloc[-win_52w:].max())
     low_52w = float(low.iloc[-win_52w:].min())
     pct_above_52w_low = ((c - low_52w) / max(low_52w, 1e-9)) * 100.0
-    pct_from_52w_high = ((c - high_52w) / max(high_52w, 1e-9)) * 100.0  # 0以下（例: -8.5%）
+    pct_from_52w_high = ((c - high_52w) / max(high_52w, 1e-9)) * 100.0
 
     min_low_th = cfg.stage2_etf_min_from_52w_low_pct if is_etf else cfg.stage2_min_from_52w_low_pct
     max_high_dd_th = cfg.stage2_max_from_52w_high_pct
 
-    # 7項目チェック（長期データ不足時は明確にFalseとし、誤って第2ステージ認定しない）
     if not has_200_history or np.isnan(s50) or np.isnan(s150) or np.isnan(s200):
         checklist = [
             ("長期データ充足（200日線＋1か月推移）", False, f"データ数 {len(df)}営業日（約220営業日以上が必要）"),
@@ -649,12 +659,13 @@ def analyze_stage_theory(
     chk6_above_50 = c > s50
     chk7_52w_position = (pct_above_52w_low >= min_low_th) and (pct_from_52w_high >= -max_high_dd_th)
 
+    # 修正：条件⑤に200日線との比較も明記
     checklist = [
         ("① 終値 ＞ 150日線・200日線", chk1_above_long, f"終値 {c:.2f} / 150日 {s150:.2f} / 200日 {s200:.2f}"),
         ("② 150日線 ＞ 200日線", chk2_150_above_200, f"150日 {s150:.2f} vs 200日 {s200:.2f}"),
         ("③ 150日線（30週線相当）が上向き", chk3_150_rising, f"20日比 {s150_slope_pct:+.2f}%"),
         ("④ 200日線が1か月以上上向き", chk4_200_rising, f"20日比 {s200_slope_pct:+.2f}%"),
-        ("⑤ 50日線 ＞ 150日線・200日線", chk5_50_above_long, f"50日 {s50:.2f} vs 150日 {s150:.2f}"),
+        ("⑤ 50日線 ＞ 150日線・200日線", chk5_50_above_long, f"50日 {s50:.2f} vs 150日 {s150:.2f} / 200日 {s200:.2f}"),
         ("⑥ 終値 ＞ 50日線（上昇基調維持）", chk6_above_50, f"50日線比 {((c - s50) / max(s50, 1e-9)) * 100.0:+.2f}%"),
         (
             f"⑦ 52週位置（安値+{min_low_th:.0f}%以上・高値-{max_high_dd_th:.0f}%以内）",
@@ -671,7 +682,7 @@ def analyze_stage_theory(
     s20_rising = bool(s20_slope_pct is not None and s20_slope_pct > 0.0)
     s50_rising = bool(s50_slope_pct is not None and s50_slope_pct > 0.0)
 
-    # 4ステージ分類（ウェインスタイン＆ミネルヴィニ統合）
+    # 修正：移行期を「直前（near）」と「移行初期（early）」に分離して過度な楽観表示を防止
     is_emerging_stage2 = False
     if is_stage2:
         stage_code = "stage2"
@@ -684,7 +695,6 @@ def analyze_stage_theory(
             f"（52週高値比 {pct_from_52w_high:+.1f}%）"
         )
     elif (c < s150) and (s150_slope_pct < -0.5) and (c < s50):
-        # 明確な下降トレンド：第4ステージ
         stage_code = "stage4"
         stage_num = 4
         stage_label = "第4ステージ【下降トレンド・手出し無用ゾーン】"
@@ -693,20 +703,35 @@ def analyze_stage_theory(
         detail = f"終値が下向きの150日線（{dist_s150_pct:+.1f}%）と50日線の下にあり下落基調"
     elif (
         chk1_above_long
+        and (s150_slope_pct >= 0.0)
+        and (dist_s50_pct >= -1.5)
+        and (
+            passed_count >= 6
+            or (passed_count == 5 and (chk2_150_above_200 or chk4_200_rising))
+        )
+    ):
+        stage_code = "stage1_to_2_near"
+        stage_num = 1
+        is_emerging_stage2 = True
+        stage_label = f"第1→第2ステージ移行期【入り直前・あと一歩（{passed_count}/7条件達成）】"
+        badge = f"🌱 第2ステージ入り直前（{passed_count}/7条件）"
+        priority = 2
+        detail = f"長期トレンド転換まであと一歩（50日線比 {dist_s50_pct:+.1f}% / 200日線傾き {s200_slope_pct:+.2f}%）"
+    elif (
+        chk1_above_long
         and (s150_slope_pct >= -0.5)
         and (dist_s50_pct >= -2.5)
         and (pct_above_52w_low >= min_low_th * 0.6)
-        and (passed_count >= 5 or (passed_count >= 4 and chk5_50_above_long))
+        and (passed_count >= 4 and chk5_50_above_long)
         and (s20_rising or s50_rising or c > s50)
     ):
-        # 第1→第2ステージ移行期（初動予備軍）または第2ステージ直前
-        stage_code = "stage1_to_2"
+        stage_code = "stage1_to_2_early"
         stage_num = 1
         is_emerging_stage2 = True
-        stage_label = f"第1→第2ステージ移行期【初動予備軍（{passed_count}/7条件達成）】"
-        badge = f"🌱 第2ステージ入り直前（{passed_count}/7条件・予備軍）"
-        priority = 2
-        detail = f"150日線・200日線の上で推移（50日線比 {dist_s50_pct:+.1f}% / 150日線傾き {s150_slope_pct:+.2f}%）"
+        stage_label = f"第1→第2ステージ移行初期【長期線の向き・並び順待ち（{passed_count}/7条件達成）】"
+        badge = f"🌿 第1→第2移行初期（{passed_count}/7条件・定着待ち）"
+        priority = 3
+        detail = f"底打ち反発の初期段階（200日線傾き {s200_slope_pct:+.2f}% / 52週高値比 {pct_from_52w_high:+.1f}%）"
     elif (
         (s150 >= s200 or pct_above_52w_low >= min_low_th)
         and (
@@ -714,7 +739,6 @@ def analyze_stage_theory(
             or (abs(s150_slope_pct) <= 1.2 and c >= s200 * 0.95 and not chk6_above_50)
         )
     ):
-        # 上昇後の勢い鈍化・天井圏保ち合い：第3ステージ警戒
         stage_code = "stage3"
         stage_num = 3
         stage_label = "第3ステージ【天井圏・保ち合い／分配警戒ゾーン】"
@@ -722,7 +746,6 @@ def analyze_stage_theory(
         priority = 3
         detail = f"長期上昇後の勢い鈍化・50日線割れ（50日線比 {dist_s50_pct:+.1f}% / 150日線傾き {s150_slope_pct:+.2f}%）"
     else:
-        # 底練り・蓄積フェーズ：第1ステージ
         stage_code = "stage1"
         stage_num = 1
         stage_label = "第1ステージ【底練り・蓄積ゾーン（上抜け待ち）】"
@@ -764,7 +787,6 @@ def detect_stage2(
     is_etf: bool = False,
     cfg: CheckerConfig = CheckerConfig(),
 ) -> Tuple[bool, str]:
-    """第2ステージ判定ラッパー（ステージ理論準拠）"""
     info = analyze_stage_theory(df, is_etf=is_etf, cfg=cfg)
     return info["is_stage2"], info["stage_label"]
 
@@ -774,7 +796,6 @@ def classify_stage2_readiness(
     is_etf: bool = True,
     cfg: CheckerConfig = CheckerConfig(),
 ) -> Dict:
-    """セクター全体の第2ステージ判定・第2ステージ入り予備軍（なりかけ）をステージ理論で精密判定する。"""
     info = analyze_stage_theory(df, is_etf=is_etf, cfg=cfg)
     return {
         "status_code": info["stage_code"],
@@ -788,11 +809,6 @@ def classify_stage2_readiness(
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def scan_market_sectors_stage2(market: str) -> List[Dict]:
-    """
-    選択された市場（米国株 / 日本株）の全セクターについて、
-    代表ETF/中核銘柄の最新株価データ（2年分）を一括取得し、
-    ステージ理論に基づき「第2ステージ定着中」「第2ステージ入り直前（予備軍）」のセクターを自動ピックアップする。
-    """
     if market == "米国株":
         sectors = ALL_US_SECTORS
         proxy_tickers = [US_SECTOR_ETF_MAP[s] for s in sectors]
@@ -800,7 +816,6 @@ def scan_market_sectors_stage2(market: str) -> List[Dict]:
         sectors = ALL_JP_SECTORS
         proxy_tickers = [JP_SECTOR_PROXY_MAP[s][0] for s in sectors]
 
-    # 200日線とその傾き、52週高安値を正確に計算するため2年分を取得
     try:
         raw_data = yf.download(
             tickers=list(set(proxy_tickers)),
@@ -828,7 +843,6 @@ def scan_market_sectors_stage2(market: str) -> List[Dict]:
             except Exception:
                 continue
 
-        # 一括取得で取れなかった場合のみ個別フォールバック
         if chosen_df is None:
             for tk in candidates:
                 try:
@@ -874,7 +888,6 @@ def scan_market_sectors_stage2(market: str) -> List[Dict]:
 
 
 def detect_rebound_sign(df: pd.DataFrame) -> Tuple[bool, str]:
-    """押し目での反発・下げ止まりサイン判定（下ヒゲ＋高値圏引け / 前日高値超え / 陽線切り返し）"""
     if len(df) < 2:
         return False, "データ不足"
 
@@ -890,7 +903,6 @@ def detect_rebound_sign(df: pd.DataFrame) -> Tuple[bool, str]:
     lower_shadow_ratio = lower_shadow / full_range
     close_pos_in_bar = (c - l) / full_range
 
-    # 下ヒゲが35%以上かつ、当日の値幅の上半分以上で引けた場合のみ強い下ヒゲ反発と認定
     has_lower_wick = (lower_shadow_ratio >= 0.35) and (close_pos_in_bar >= 0.50)
     bullish_reversal = (c > o) and (c > prev_c)
     broke_prev_high = c > prev_h
@@ -915,7 +927,6 @@ def analyze_high_zone_and_distribution(
     obv_norm_series: pd.Series,
     cfg: CheckerConfig,
 ) -> Dict:
-    """高値圏圧縮（スクイーズ）と本格売り抜け（ディストリビューション）を切り分けて判定する。"""
     last_close = float(df["Close"].iloc[-1])
     box_high = float(box_df["High"].max())
     dist_from_high_pct = ((box_high - last_close) / max(box_high, 1e-9)) * 100.0
@@ -1014,7 +1025,6 @@ def analyze_rs_vs_benchmark(
     period: int = 20,
     rebound_min_pct: float = 1.0,
 ) -> Dict:
-    """対ベンチマーク（自動判定指数）のRSラインと押し目反発判定"""
     if bench_close is None or bench_close.empty:
         return {
             "rs_change_pct": 0.0,
@@ -1074,7 +1084,7 @@ def evaluate_pullback(
     cfg: CheckerConfig = CheckerConfig(),
     bench_cache: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> Dict:
-    """ステージ理論＋押し目ルールに基づく総合評価（ベンチマークは銘柄コードから自動判定・2年分データで200日線と52週高安値を正確に算出）"""
+    """ステージ理論＋押し目ルールに基づく総合評価（20日線抵抗・RR比・日本株注文目安を統合）"""
     tk_upper = ticker.strip().upper()
     bench_ticker, bench_label = resolve_benchmark_auto(tk_upper, override_bench)
     meta = fetch_ticker_metadata(tk_upper)
@@ -1099,7 +1109,8 @@ def evaluate_pullback(
     mfi_series = calc_mfi(stock_df, cfg.mfi_period)
     obv_norm_series = calc_obv_normalized(stock_df, lookback=60)
 
-    box_df = stock_df.iloc[-cfg.box_lookback:]
+    lookback_n = min(cfg.box_lookback, len(stock_df))
+    box_df = stock_df.iloc[-lookback_n:]
     box_start_date = box_df.index[0].strftime("%Y-%m-%d")
     box_end_date = box_df.index[-1].strftime("%Y-%m-%d")
 
@@ -1114,6 +1125,7 @@ def evaluate_pullback(
     last_sma20 = float(sma20.iloc[-1])
     sma20_rising = bool(len(sma20.dropna()) >= 6 and float(sma20.iloc[-1]) > float(sma20.iloc[-6]))
     above_sma20 = last_close >= last_sma20
+    dist_sma20_pct = ((last_close - last_sma20) / max(last_sma20, 1e-9)) * 100.0
 
     dist_valley_pct = ((last_close - valley_line) / max(valley_line, 1e-9)) * 100.0
     pullback_target_price = valley_line * (1.0 + cfg.valley_tolerance_pct / 100.0)
@@ -1122,12 +1134,18 @@ def evaluate_pullback(
     stop_loss_price = valley_line * (1.0 - cfg.stop_buffer_pct / 100.0)
     risk_pct = ((stop_loss_price - last_close) / max(last_close, 1e-9)) * 100.0
 
+    # 新規：自動山線までの上値余地とリスクリワード比（RR比）
+    upside_to_mountain_pct = ((mountain_line - last_close) / max(last_close, 1e-9)) * 100.0
+    risk_abs = last_close - stop_loss_price
+    reward_abs = mountain_line - last_close
+    rr_ratio = (reward_abs / risk_abs) if (risk_abs > 0 and reward_abs > 0) else 0.0
+
     total_box_vol = float(box_df["Volume"].sum())
     above_vol_ratio = float(
         (box_df.loc[box_df["Close"] > last_close, "Volume"].sum() / total_box_vol) * 100.0
     ) if total_box_vol > 0 else 0.0
 
-    is_etf_flag = (tk_upper in SECTOR_ETF_TICKERS) or (meta.get("weight_source") == "セクター全体ETF")
+    is_etf_flag = (tk_upper in SECTOR_ETF_TICKERS) or (meta.get("weight_source") == "米国セクター全体ETF")
     stage_info = analyze_stage_theory(stock_df, is_etf=is_etf_flag, cfg=cfg)
     is_stage2 = stage_info["is_stage2"]
     stage_label = stage_info["stage_label"]
@@ -1150,7 +1168,6 @@ def evaluate_pullback(
     in_mid_air = dist_valley_pct > cfg.valley_tolerance_pct
     broken_valley = last_close < valley_line
 
-    # 総合判定（第4ステージ・谷線割れ・本格売り抜けは即DANGER）
     if broken_valley or dist_analysis["is_confirmed_danger"] or stage_code == "stage4":
         signal = "🔴 DANGER"
         if stage_code == "stage4":
@@ -1165,8 +1182,10 @@ def evaluate_pullback(
         if not is_stage2:
             if stage_code == "stage3":
                 wait_reasons.append("第3ステージ警戒（天井圏・勢い鈍化）")
-            elif stage_code == "stage1_to_2":
-                wait_reasons.append(f"第1→第2ステージ移行期（{stage_info['passed_count']}/7条件・本格定着待ち）")
+            elif stage_code == "stage1_to_2_near":
+                wait_reasons.append(f"第2ステージ入り直前（{stage_info['passed_count']}/7条件・あと一歩）")
+            elif stage_code == "stage1_to_2_early":
+                wait_reasons.append(f"第1→第2移行初期（{stage_info['passed_count']}/7条件・長期線定着待ち）")
             elif stage_code == "stage1":
                 wait_reasons.append(f"第1ステージ（底練り中・{stage_info['passed_count']}/7条件）")
             else:
@@ -1175,19 +1194,28 @@ def evaluate_pullback(
             wait_reasons.append(f"高値圏圧縮中（直近5日値幅 {dist_analysis['range_5d_pct']:.1f}%：上抜けまたは押し目待ち）")
         elif in_mid_air:
             wait_reasons.append(f"谷線から+{dist_valley_pct:.1f}%離れ（許容+{cfg.valley_tolerance_pct:.1f}%超の途中の空間）")
+        if not above_sma20:
+            wait_reasons.append(f"20日線の下（{dist_sma20_pct:+.1f}%・短期抵抗あり）")
         if not has_rebound:
             wait_reasons.append("明確な反発足待ち")
         signal_reason = " / ".join(wait_reasons) if wait_reasons else "条件待ち"
     else:
         signal = "🟢 GO"
-        signal_reason = "第2ステージ（7/7条件定着）・谷線引きつけ・反発サインが揃い、本格売り抜け警戒なし"
+        if above_sma20:
+            signal_reason = "第2ステージ（7/7条件定着）・谷線引きつけ・20日線上・反発サインが揃い、売り抜け警戒なし"
+        else:
+            signal_reason = (
+                f"第2ステージ定着・谷線引きつけ・反発確認（※終値は20日線比 {dist_sma20_pct:+.1f}% のため、"
+                "20日線突破確認または分割エントリー推奨）"
+            )
 
-    # スコア算出（第2ステージ外は上限キャップをかけて直感的な一貫性を担保）
     score = 0
     if is_stage2:
         score += 25
-    elif stage_code == "stage1_to_2":
-        score += 12
+    elif stage_code == "stage1_to_2_near":
+        score += 15
+    elif stage_code == "stage1_to_2_early":
+        score += 10
     if above_sma20 and sma20_rising:
         score += 15
     elif above_sma20 or sma20_rising:
@@ -1209,22 +1237,24 @@ def evaluate_pullback(
     elif dist_analysis["minor_notes"] and not dist_analysis["is_high_squeeze"]:
         score = max(0, score - 5)
 
-    # ステージ別のスコア上限キャップ
     if stage_code == "stage4":
         score = min(score, 30)
     elif stage_code in ("stage1", "stage3", "insufficient"):
         score = min(score, 50)
-    elif stage_code == "stage1_to_2":
-        score = min(score, 65)
+    elif stage_code == "stage1_to_2_early":
+        score = min(score, 58)
+    elif stage_code == "stage1_to_2_near":
+        score = min(score, 68)
 
     score = min(100, max(0, score))
 
-    # チャート表示用に移動平均線列を付与した履歴（直近150営業日）
+    # チャート表示用に直近260営業日（約1年）を保持し、出来高20日平均も付与
     hist_df = stock_df.copy()
     hist_df["SMA20"] = sma20
     hist_df["SMA50"] = calc_sma(close, 50)
     hist_df["SMA150"] = calc_sma(close, 150)
     hist_df["SMA200"] = calc_sma(close, 200)
+    hist_df["VolMA20"] = hist_df["Volume"].rolling(20, min_periods=5).mean()
 
     return {
         "ticker": tk_upper,
@@ -1237,7 +1267,10 @@ def evaluate_pullback(
         "bench_ticker": bench_ticker,
         "bench_label": bench_label,
         "last_date": stock_df.index[-1].strftime("%Y-%m-%d"),
+        "box_start_date": box_start_date,
+        "box_end_date": box_end_date,
         "box_period": f"{box_start_date} 〜 {box_end_date}",
+        "box_lookback": lookback_n,
         "signal": signal,
         "signal_reason": signal_reason,
         "score": score,
@@ -1249,6 +1282,7 @@ def evaluate_pullback(
         "sma20": last_sma20,
         "sma20_rising": sma20_rising,
         "above_sma20": above_sma20,
+        "dist_sma20_pct": dist_sma20_pct,
         "valley_line": valley_line,
         "mountain_line": mountain_line,
         "dist_valley_pct": dist_valley_pct,
@@ -1256,6 +1290,8 @@ def evaluate_pullback(
         "pct_to_pullback_zone": pct_to_pullback_zone,
         "stop_loss_price": stop_loss_price,
         "risk_pct": risk_pct,
+        "upside_to_mountain_pct": upside_to_mountain_pct,
+        "rr_ratio": rr_ratio,
         "cmf": cmf_val,
         "mfi": mfi_val,
         "obv_norm": obv_norm_val,
@@ -1268,12 +1304,11 @@ def evaluate_pullback(
         "above_vol_ratio": above_vol_ratio,
         "poc_price": poc_price,
         "dist_analysis": dist_analysis,
-        "history": hist_df.tail(150),
+        "history": hist_df.tail(260),
     }
 
 
 def enrich_beginner_classifications(results: List[Dict], cfg: CheckerConfig) -> List[Dict]:
-    """セクター内の押し目順位・重要度バッジ・初心者向けステータスを付与する"""
     sector_groups: Dict[str, List[Dict]] = {}
     for r in results:
         sec_key = f"{r['market']}_{r['sector']}"
@@ -1308,6 +1343,7 @@ def enrich_beginner_classifications(results: List[Dict], cfg: CheckerConfig) -> 
         w_pct = float(r.get("sector_weight_pct") or 0.0)
         r["importance_badge"] = format_importance_badge(w_pct)
 
+        mkt = r["market"]
         da = r["dist_analysis"]
         is_stage2 = r["is_stage2"]
         stage_code = r["stage_code"]
@@ -1318,6 +1354,12 @@ def enrich_beginner_classifications(results: List[Dict], cfg: CheckerConfig) -> 
         rs_strong = r["rs_is_strong"] or r["rs_is_rebounding"]
         above_20 = r["above_sma20"]
 
+        valley_disp = format_price(r["valley_line"], mkt)
+        pb_disp = format_price(r["pullback_target_price"], mkt, order_round="floor")
+        stop_disp = format_price(r["stop_loss_price"], mkt, order_round="floor")
+        mtn_disp = format_price(r["mountain_line"], mkt)
+        sma20_disp = format_price(r["sma20"], mkt)
+
         in_pullback_zone = (0.0 <= dist_v <= cfg.valley_tolerance_pct)
         near_pullback_zone = (cfg.valley_tolerance_pct < dist_v <= cfg.near_pullback_pct)
 
@@ -1327,7 +1369,7 @@ def enrich_beginner_classifications(results: List[Dict], cfg: CheckerConfig) -> 
             if stage_code == "stage4":
                 b_advice = "第4ステージ（下降トレンド：下向きの150日線・50日線の下）です。逆張りは避けて完全に見送りましょう。"
             elif dist_v < 0.0:
-                b_advice = f"支持線（谷線 {r['valley_line']:.2f}）を割っています。底打ち確認まで手を出さず見送りです。"
+                b_advice = f"支持線（谷線 {valley_disp}）を割っています。底打ち確認まで手を出さず見送りです。"
             else:
                 b_advice = "高値圏で売り抜けサインが出ています。新規買いは控えて様子見が安全です。"
             b_next_step = "見送り（トレンド回復待ち）"
@@ -1335,59 +1377,69 @@ def enrich_beginner_classifications(results: List[Dict], cfg: CheckerConfig) -> 
         elif is_stage2 and in_pullback_zone and (has_reb or above_20) and (cmf > 0 or rs_strong):
             b_status = "🚀 押し目で強くて上昇中（最有力候補）"
             b_priority = 1
+            sma20_note = "" if above_20 else f"（※現在20日線 {sma20_disp} の下にあるため分割エントリーまたは上抜け確認がより安全）"
             b_advice = (
                 f"ステージ理論7/7条件クリアの第2ステージ定着銘柄で、理想の押し目ゾーン（谷線+{dist_v:.1f}%）にて反発と資金流入（CMF {cmf:+.2f}）を確認。"
-                f"セクター内でも重要度「{r['importance_badge']}」で、損切り目安 {r['stop_loss_price']:.2f} を守れるならエントリー最有力です。"
+                f"想定リスクリワード比は {r['rr_ratio']:.2f}:1、逆指値目安 {stop_disp} を守れるならエントリー最有力です。{sma20_note}"
             )
-            b_next_step = f"買い検討OK（逆指値目安: {r['stop_loss_price']:.2f}）"
+            b_next_step = f"買い検討OK（逆指値目安: {stop_disp}）"
 
         elif is_stage2 and in_pullback_zone and (cmf >= 0.03 or rs_strong or r["obv_norm"] >= 50.0):
             b_status = "💪 押し目で尚且つ強い（反発サイン待ち）"
             b_priority = 2
             b_advice = (
                 f"第2ステージ定着かつ絶好の買いゾーン（谷線+{dist_v:.1f}%）まで引きつけ済みで、需給・指数比の強さも良好です。"
-                "陽線や下ヒゲなどの反発サインが出たら買い出動の好機です。"
+                f"陽線や下ヒゲ、または20日線（{sma20_disp}）回復が出たら買い出動の好機です。"
             )
-            b_next_step = f"反発足が出たら買い（上限目安: {r['pullback_target_price']:.2f}）"
+            b_next_step = f"反発足が出たら買い（上限目安: {pb_disp}）"
 
         elif is_stage2 and (near_pullback_zone or (sec_total >= 2 and sec_rank == 1 and dist_v <= cfg.near_pullback_pct + 2.0)):
             b_status = "👀 セクター内で押し目に近い（待機・アラート）"
             b_priority = 3
             diff_to_zone = abs(r["pct_to_pullback_zone"])
             b_advice = (
-                f"第2ステージ定着中で「{r['sector']}」セクター内 {sec_rank}/{sec_total}位 の押し目近接銘柄（{r['importance_badge']}）です。"
-                f"買いゾーン上限（{r['pullback_target_price']:.2f}）まであと約 {diff_to_zone:.1f}% 下がるか、"
-                f"20日線（{r['sma20']:.2f}）を明確に上抜けるのを待ちましょう。"
+                f"第2ステージ定着中で「{r['sector']}」セクター内 {sec_rank}/{sec_total}位 の押し目近接銘柄です。"
+                f"買いゾーン上限（{pb_disp}）まであと約 {diff_to_zone:.1f}% 下がるのを待ちましょう。"
             )
-            b_next_step = f"{r['pullback_target_price']:.2f} 付近への押し待ち"
+            b_next_step = f"{pb_disp} 付近への押し待ち"
 
         elif da["is_high_squeeze"] and is_stage2:
             b_status = "🔥 高値圏でパワー蓄積中（ブレイク待ち）"
             b_priority = 3
             b_advice = (
                 f"第2ステージ定着かつ高値圏で値幅がギュッと縮まっています（5日値幅 {da['range_5d_pct']:.1f}%）。"
-                f"抵抗線（山線 {r['mountain_line']:.2f}）を出来高増で上抜けるか、押し目を作るのを待ちます。"
+                f"抵抗線（山線 {mtn_disp}）を出来高増で上抜けるか、押し目を作るのを待ちます。"
             )
-            b_next_step = f"山線 {r['mountain_line']:.2f} 突破待ち"
+            b_next_step = f"山線 {mtn_disp} 突破待ち"
 
         elif is_stage2:
             b_status = "⏸️ 上昇トレンド中・まだ高い位置（様子見）"
             b_priority = 4
             diff_to_zone = abs(r["pct_to_pullback_zone"])
             b_advice = (
-                f"第2ステージ定着は良好ですが、谷線から +{dist_v:.1f}% 離れており今は割高な位置です。"
-                f"買いゾーン（{r['pullback_target_price']:.2f} 以下、あと約 {diff_to_zone:.1f}% 下落）まで引きつけるのが安全です。"
+                f"第2ステージ定着は良好ですが、谷線から +{dist_v:.1f}% 離れており今は割高な位置です（RR比 {r['rr_ratio']:.2f}:1）。"
+                f"買いゾーン（{pb_disp} 以下、あと約 {diff_to_zone:.1f}% 下落）まで引きつけるのが安全です。"
             )
-            b_next_step = f"{r['pullback_target_price']:.2f} 以下まで引きつけ待ち"
+            b_next_step = f"{pb_disp} 以下まで引きつけ待ち"
 
-        elif stage_code == "stage1_to_2":
-            b_status = f"🌱 第2ステージ入り直前（{si['passed_count']}/7条件・予備軍）"
-            b_priority = 4
+        elif stage_code == "stage1_to_2_near":
+            b_status = f"🌱 第2ステージ入り直前（{si['passed_count']}/7条件・あと一歩）"
+            b_priority = 3
             b_advice = (
-                f"第1→第2ステージへの移行期です（7項目中 {si['passed_count']}項目クリア）。"
-                "150日線・200日線の上向き定着と50日＞150日＞200日の並び順完成を待ちましょう。"
+                f"第2ステージ定着まであと1〜2条件です（{si['passed_count']}/7条件達成）。"
+                f"未達成項目のクリア、または押し目ゾーン（{pb_disp} 以下）への引きつけを待ちましょう。"
             )
-            b_next_step = "第2ステージ（7/7条件）定着待ち"
+            b_next_step = f"7/7条件達成 または {pb_disp} 押し待ち"
+
+        elif stage_code == "stage1_to_2_early":
+            b_status = f"🌿 第1→第2移行初期（{si['passed_count']}/7条件・定着待ち）"
+            b_priority = 4
+            sma20_caution = f"短期でも20日線（{sma20_disp}）の下にあり戻り売りに注意が必要です。" if not above_20 else ""
+            b_advice = (
+                f"底打ち反発の初期段階ですが、200日線の傾きや52週高値からの距離など長期条件がまだ整っていません（{si['passed_count']}/7条件）。"
+                f"{sma20_caution}無理に飛び乗らず、{pb_disp} 以下の押し目か、山線（{mtn_disp}）上抜け＋第2ステージ定着を待ちましょう。"
+            )
+            b_next_step = f"定着待ち（押し目目安: {pb_disp} 以下）"
 
         elif stage_code == "stage3":
             b_status = "⚠️ 第3ステージ警戒（天井圏・勢い鈍化）"
@@ -1416,9 +1468,10 @@ def enrich_beginner_classifications(results: List[Dict], cfg: CheckerConfig) -> 
 
 
 def build_gemini_prompt(r: Dict) -> str:
-    """Gemini相談用の整形済みテキストを生成（ステージ理論7項目の内訳も完全添付）"""
+    """Gemini相談用の整形済みテキストを生成（20日線抵抗・RR比・日本株注文目安・出典も明記）"""
     da = r["dist_analysis"]
     si = r["stage_info"]
+    mkt = r["market"]
     nl = chr(10)
     danger_lines = nl.join([f"  - [本格警戒] {w}" for w in da["danger_factors"]]) if da["danger_factors"] else "  - なし"
     note_lines = nl.join([f"  - [経過観察メモ] {n}" for n in da["minor_notes"]]) if da["minor_notes"] else "  - なし"
@@ -1428,27 +1481,32 @@ def build_gemini_prompt(r: Dict) -> str:
     ])
     squeeze_text = f"はい（直近5日値幅 {da['range_5d_pct']:.1f}%）" if da["is_high_squeeze"] else "いいえ"
     sma20_dir = "上向き" if r["sma20_rising"] else "横ばい・下向き"
+    sma20_pos = f"終値は20日線比 {r['dist_sma20_pct']:+.2f}%" + ("（短期抵抗あり）" if not r["above_sma20"] else "（上回り維持）")
+
     s50_str = f"{si['sma50']:.2f}" if not np.isnan(si["sma50"]) else "データ不足"
     s150_str = f"{si['sma150']:.2f}" if not np.isnan(si["sma150"]) else "データ不足"
     s200_str = f"{si['sma200']:.2f}" if not np.isnan(si["sma200"]) else "データ不足"
     s150_slp = f"{si['sma150_slope_pct']:+.2f}%" if si["sma150_slope_pct"] is not None else "N/A"
     s200_slp = f"{si['sma200_slope_pct']:+.2f}%" if si["sma200_slope_pct"] is not None else "N/A"
 
+    pb_order = format_price(r["pullback_target_price"], mkt, order_round="floor")
+    stop_order = format_price(r["stop_loss_price"], mkt, order_round="floor")
+
     lines = [
         f"【チェッカー分析結果共有：{r['ticker']}（{r['stock_name']}）】",
-        f"基準日：{r['last_date']}（ボックス期間：{r['box_period']}）",
-        f"市場・セクター：{r['market']} ／ {r['sector']}（セクター内重要度：{r['importance_badge']}・押し目順位 {r['sector_pullback_rank']}/{r['sector_total_count']}位）",
+        f"基準日：{r['last_date']}（ボックス期間：{r['box_period']} / {r['box_lookback']}営業日）",
+        f"市場・セクター：{r['market']} ／ {r['sector']}（セクター内重要度：{r['importance_badge']}［出典：{r['weight_source']}］・押し目順位 {r['sector_pullback_rank']}/{r['sector_total_count']}位）",
         f"初心者向け状態判定：{r['beginner_status']}",
         f"総合判定：{r['signal']}（{r['signal_reason']}） ｜ 押し目スコア：{r['score']} / 100",
         f"ステージ（ウェインスタイン＆ミネルヴィニ理論準拠）：{r['stage_label']}（達成 {si['passed_count']}/{si['total_checks']}項目）",
-        f"・最新終値：{r['last_close']:.2f}",
-        f"・移動平均線：20日 {r['sma20']:.2f}（{sma20_dir}） ／ 50日 {s50_str} ／ 150日 {s150_str}（20日比 {s150_slp}） ／ 200日 {s200_str}（20日比 {s200_slp}）",
+        f"・最新終値：{r['last_close']:.2f}（表示：{format_price(r['last_close'], mkt)}）",
+        f"・移動平均線：20日 {r['sma20']:.2f}（{sma20_dir}・{sma20_pos}） ／ 50日 {s50_str} ／ 150日 {s150_str}（20日比 {s150_slp}） ／ 200日 {s200_str}（20日比 {s200_slp}）",
         f"・52週位置：52週高値 {si['high_52w']:.2f}（高値比 {si['pct_from_52w_high']:+.1f}%） ／ 52週安値 {si['low_52w']:.2f}（安値比 {si['pct_above_52w_low']:+.1f}%）",
         "【第2ステージ理論チェック内訳】",
         stage_chk_lines,
-        f"・自動谷線（支持線）：{r['valley_line']:.2f}（乖離 {r['dist_valley_pct']:+.2f}% ／ 押し目上限目安 {r['pullback_target_price']:.2f}）",
-        f"・自動山線（抵抗線）：{r['mountain_line']:.2f}（高値からの距離 -{da['dist_from_high_pct']:.2f}%）",
-        f"・逆指値目安（谷線下）：{r['stop_loss_price']:.2f}（想定損切り幅 {r['risk_pct']:+.2f}%）",
+        f"・自動谷線（支持線）：{r['valley_line']:.2f}（乖離 {r['dist_valley_pct']:+.2f}% ／ 押し目上限目安 {r['pullback_target_price']:.2f}［実注文目安 {pb_order}］）",
+        f"・自動山線（抵抗線）：{r['mountain_line']:.2f}（上値余地 {r['upside_to_mountain_pct']:+.2f}% / 高値からの距離 -{da['dist_from_high_pct']:.2f}%）",
+        f"・逆指値目安（谷線下）：{r['stop_loss_price']:.2f}［実注文目安 {stop_order}］（想定損切り幅 {r['risk_pct']:+.2f}% ／ 山線比リスクリワード比 {r['rr_ratio']:.2f}:1）",
         f"・需給指標：CMF 20 = {r['cmf']:+.3f} ／ MFI 14 = {r['mfi']:.1f} ／ OBV正規化(0-100) = {r['obv_norm']:.1f}",
         f"・反発サイン：{r['rebound_detail']}",
         f"・RSライン（補助）：{r['rs_status']}（対 {r['bench_label']}）",
@@ -1464,8 +1522,338 @@ def build_gemini_prompt(r: Dict) -> str:
     return nl.join(lines)
 
 
+def render_price_chart(
+    r: Dict,
+    view_days: int = 120,
+    chart_style: str = "ローソク足",
+    show_ma: bool = True,
+    show_levels: bool = True,
+) -> None:
+    """
+    視認性を大幅に改善した2段構成チャート（上段：価格＋押し目ゾーン＋移動平均線＋重要水準、下段：出来高＋20日平均）。
+    Plotly優先、未インストール時はStreamlit標準のAltairで描画する。
+    """
+    df = r["history"].tail(view_days).copy()
+    if df.empty:
+        st.warning("チャート表示用の履歴データがありません。")
+        return
+
+    mkt = r["market"]
+    currency_unit = "円" if mkt == "日本株" else ("USD" if mkt == "米国株" else "")
+    dates_str = df.index.strftime("%Y-%m-%d").tolist()
+    df["DateStr"] = dates_str
+
+    valley = r["valley_line"]
+    pb_upper = r["pullback_target_price"]
+    mountain = r["mountain_line"]
+    stop_loss = r["stop_loss_price"]
+    poc = r["poc_price"]
+
+    # 価格Y軸レンジを表示期間内＋重要水準に合わせて自動調整（潰れ防止）
+    price_candidates = [
+        float(df["Low"].min()),
+        float(df["High"].max()),
+        valley,
+        pb_upper,
+        mountain,
+        stop_loss,
+    ]
+    if show_ma:
+        for col in ("SMA20", "SMA50", "SMA150", "SMA200"):
+            valid_col = df[col].dropna()
+            if not valid_col.empty:
+                price_candidates.extend([float(valid_col.min()), float(valid_col.max())])
+    y_min_raw = min(price_candidates)
+    y_max_raw = max(price_candidates)
+    y_pad = max((y_max_raw - y_min_raw) * 0.06, 1e-6)
+    y_min = max(0.0, y_min_raw - y_pad)
+    y_max = y_max_raw + y_pad
+
+    # ボックス算出期間が現在の表示範囲内にあるか判定
+    box_start = r["box_start_date"]
+    box_end = r["box_end_date"]
+    box_x0 = box_start if box_start in dates_str else dates_str[0]
+    box_x1 = box_end if box_end in dates_str else dates_str[-1]
+
+    if HAS_PLOTLY:
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.05,
+            row_heights=[0.74, 0.26],
+        )
+
+        # ボックス期間の背景ハイライト（淡いブルーグレー）
+        fig.add_vrect(
+            x0=box_x0,
+            x1=box_x1,
+            fillcolor="rgba(100, 116, 139, 0.08)",
+            line_width=0,
+            row=1,
+            col=1,
+        )
+
+        # 押し目許容ゾーン（谷線〜押し目上限）を半透明グリーン帯で強調
+        if show_levels:
+            fig.add_hrect(
+                y0=valley,
+                y1=pb_upper,
+                fillcolor="rgba(16, 185, 129, 0.14)",
+                line_width=0,
+                annotation_text=f"押し目ゾーン ({format_price(valley, mkt)}〜{format_price(pb_upper, mkt, 'floor')})",
+                annotation_position="top left",
+                annotation_font=dict(size=11, color="#047857"),
+                row=1,
+                col=1,
+            )
+
+        # ローソク足 または 終値ライン
+        if chart_style == "ローソク足":
+            fig.add_trace(
+                go.Candlestick(
+                    x=dates_str,
+                    open=df["Open"],
+                    high=df["High"],
+                    low=df["Low"],
+                    close=df["Close"],
+                    name="株価（ローソク足）",
+                    increasing_line_color="#16a34a",
+                    increasing_fillcolor="#22c55e",
+                    decreasing_line_color="#dc2626",
+                    decreasing_fillcolor="#ef4444",
+                ),
+                row=1,
+                col=1,
+            )
+        else:
+            fig.add_trace(
+                go.Scatter(
+                    x=dates_str,
+                    y=df["Close"],
+                    mode="lines",
+                    name="終値",
+                    line=dict(color="#111827", width=2.2),
+                ),
+                row=1,
+                col=1,
+            )
+
+        # 移動平均線（太さと色を明確に区別）
+        if show_ma:
+            ma_specs = [
+                ("SMA20", "20日線（短期）", "#f59e0b", 1.4, "solid"),
+                ("SMA50", "50日線（中期）", "#2563eb", 1.8, "solid"),
+                ("SMA150", "150日線（30週相当）", "#7c3aed", 2.0, "solid"),
+                ("SMA200", "200日線（長期基準）", "#db2777", 2.4, "solid"),
+            ]
+            for col, label, color, width, dash in ma_specs:
+                if df[col].notna().any():
+                    fig.add_trace(
+                        go.Scatter(
+                            x=dates_str,
+                            y=df[col],
+                            mode="lines",
+                            name=label,
+                            line=dict(color=color, width=width, dash=dash),
+                            hovertemplate=f"{label}: %{{y:,.2f}}<extra></extra>",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+
+        # 重要水平線（端から端へのトレースにすることでラベル重なりを完全防止し、凡例＆ホバーで自在に確認）
+        if show_levels:
+            level_specs = [
+                (mountain, f"自動山線（抵抗） {format_price(mountain, mkt)}", "#dc2626", "dash", 1.5),
+                (pb_upper, f"押し目上限 {format_price(pb_upper, mkt, 'floor')}", "#059669", "dot", 1.4),
+                (poc, f"POC（最大出来高） {format_price(poc, mkt)}", "#6366f1", "dashdot", 1.2),
+                (valley, f"自動谷線（支持） {format_price(valley, mkt)}", "#0284c7", "dash", 1.6),
+                (stop_loss, f"逆指値目安 {format_price(stop_loss, mkt, 'floor')}", "#991b1b", "dot", 1.4),
+            ]
+            for lvl_val, lvl_name, lvl_color, lvl_dash, lvl_width in level_specs:
+                fig.add_trace(
+                    go.Scatter(
+                        x=[dates_str[0], dates_str[-1]],
+                        y=[lvl_val, lvl_val],
+                        mode="lines",
+                        name=lvl_name,
+                        line=dict(color=lvl_color, width=lvl_width, dash=lvl_dash),
+                        hovertemplate=f"{lvl_name}<extra></extra>",
+                    ),
+                    row=1,
+                    col=1,
+                )
+
+        # 下段：出来高バー（陽線＝緑、陰線＝赤）＋ 20日平均出来高ライン
+        vol_colors = [
+            "rgba(34, 197, 94, 0.55)" if float(c) >= float(o) else "rgba(239, 68, 68, 0.55)"
+            for o, c in zip(df["Open"], df["Close"])
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=dates_str,
+                y=df["Volume"],
+                name="出来高",
+                marker_color=vol_colors,
+                showlegend=False,
+                hovertemplate="出来高: %{y:,.0f}<extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+        if df["VolMA20"].notna().any():
+            fig.add_trace(
+                go.Scatter(
+                    x=dates_str,
+                    y=df["VolMA20"],
+                    mode="lines",
+                    name="出来高20日平均",
+                    line=dict(color="#334155", width=1.4),
+                    hovertemplate="出来高20日平均: %{y:,.0f}<extra></extra>",
+                ),
+                row=2,
+                col=1,
+            )
+
+        fig.update_layout(
+            height=560,
+            margin=dict(l=12, r=18, t=36, b=16),
+            hovermode="x unified",
+            xaxis_rangeslider_visible=False,
+            legend=dict(
+                orientation="h",
+                yanchor="bottom",
+                y=1.02,
+                xanchor="left",
+                x=0.0,
+                font=dict(size=11),
+            ),
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+        )
+
+        # 休日ギャップをなくすためカテゴリ軸を使用し、目盛りを間引いて見やすくする
+        fig.update_xaxes(type="category", nticks=8, showgrid=True, gridcolor="rgba(148, 163, 184, 0.2)")
+        fig.update_yaxes(
+            title_text=f"株価 ({currency_unit})" if currency_unit else "株価",
+            range=[y_min, y_max],
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.2)",
+            tickformat=",",
+            row=1,
+            col=1,
+        )
+        fig.update_yaxes(
+            title_text="出来高",
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.2)",
+            row=2,
+            col=1,
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
+        return
+
+    # フォールバック：Altair（Streamlit標準同梱）による2段チャート
+    if HAS_ALTAIR:
+        st.caption("※ `plotly` 未導入のため Altair モードで描画しています（`pip install plotly` でローソク足操作がさらに快適になります）。")
+        alt_df = df.reset_index()
+        alt_df["Date"] = pd.to_datetime(alt_df.iloc[:, 0])
+        alt_df["IsUp"] = np.where(alt_df["Close"] >= alt_df["Open"], "陽線", "陰線")
+
+        base = alt.Chart(alt_df).encode(x=alt.X("Date:T", title="日付"))
+        layers = []
+
+        if show_levels:
+            zone_df = pd.DataFrame({"y1": [valley], "y2": [pb_upper]})
+            zone_layer = (
+                alt.Chart(zone_df)
+                .mark_rect(color="#10b981", opacity=0.14)
+                .encode(y=alt.Y("y1:Q", scale=alt.Scale(domain=[y_min, y_max])), y2="y2:Q")
+            )
+            layers.append(zone_layer)
+
+        if chart_style == "ローソク足":
+            wick = base.mark_rule().encode(
+                y=alt.Y("Low:Q", title="株価", scale=alt.Scale(domain=[y_min, y_max])),
+                y2="High:Q",
+                color=alt.Color("IsUp:N", scale=alt.Scale(domain=["陽線", "陰線"], range=["#16a34a", "#dc2626"]), legend=None),
+            )
+            body = base.mark_bar(size=4).encode(
+                y="Open:Q",
+                y2="Close:Q",
+                color=alt.Color("IsUp:N", scale=alt.Scale(domain=["陽線", "陰線"], range=["#22c55e", "#ef4444"]), legend=None),
+                tooltip=["Date:T", "Open:Q", "High:Q", "Low:Q", "Close:Q", "Volume:Q"],
+            )
+            layers.extend([wick, body])
+        else:
+            price_line = base.mark_line(color="#111827", strokeWidth=2).encode(
+                y=alt.Y("Close:Q", title="株価", scale=alt.Scale(domain=[y_min, y_max])),
+                tooltip=["Date:T", "Close:Q", "Volume:Q"],
+            )
+            layers.append(price_line)
+
+        if show_ma:
+            ma_long = alt_df[["Date", "SMA20", "SMA50", "SMA150", "SMA200"]].melt("Date", var_name="線種", value_name="価格").dropna()
+            ma_chart = (
+                alt.Chart(ma_long)
+                .mark_line(strokeWidth=1.6)
+                .encode(
+                    x="Date:T",
+                    y=alt.Y("価格:Q", scale=alt.Scale(domain=[y_min, y_max])),
+                    color=alt.Color(
+                        "線種:N",
+                        scale=alt.Scale(
+                            domain=["SMA20", "SMA50", "SMA150", "SMA200"],
+                            range=["#f59e0b", "#2563eb", "#7c3aed", "#db2777"],
+                        ),
+                    ),
+                )
+            )
+            layers.append(ma_chart)
+
+        if show_levels:
+            rules_df = pd.DataFrame([
+                {"水準": "山線（抵抗）", "価格": mountain},
+                {"水準": "押し目上限", "価格": pb_upper},
+                {"水準": "谷線（支持）", "価格": valley},
+                {"水準": "逆指値目安", "価格": stop_loss},
+            ])
+            rule_chart = (
+                alt.Chart(rules_df)
+                .mark_rule(strokeDash=[5, 4], strokeWidth=1.4)
+                .encode(
+                    y=alt.Y("価格:Q", scale=alt.Scale(domain=[y_min, y_max])),
+                    color=alt.Color(
+                        "水準:N",
+                        scale=alt.Scale(
+                            domain=["山線（抵抗）", "押し目上限", "谷線（支持）", "逆指値目安"],
+                            range=["#dc2626", "#059669", "#0284c7", "#991b1b"],
+                        ),
+                    ),
+                    tooltip=["水準:N", "価格:Q"],
+                )
+            )
+            layers.append(rule_chart)
+
+        upper = alt.layer(*layers).properties(height=360)
+        vol_bar = base.mark_bar(opacity=0.65).encode(
+            y=alt.Y("Volume:Q", title="出来高"),
+            color=alt.Color("IsUp:N", scale=alt.Scale(domain=["陽線", "陰線"], range=["#22c55e", "#ef4444"]), legend=None),
+        ).properties(height=110)
+
+        st.altair_chart(alt.vconcat(upper, vol_bar).resolve_scale(x="shared"), use_container_width=True)
+        return
+
+    # 最終フォールバック
+    fallback_df = df[["Close", "SMA20", "SMA50", "SMA150", "SMA200"]].copy()
+    fallback_df["押し目上限"] = pb_upper
+    fallback_df["谷線"] = valley
+    st.line_chart(fallback_df)
+
+
 def render_copy_button(text_to_copy: str, button_id: str) -> None:
-    """ワンクリックでクリップボードにコピーできるHTMLボタンを描画"""
     escaped_text = json.dumps(text_to_copy)
     nl = chr(10)
     html_lines = [
@@ -1488,11 +1876,11 @@ def render_copy_button(text_to_copy: str, button_id: str) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="第2ステージ押し目チェッカー（ステージ理論準拠・完全検証版）", layout="wide")
-    st.title("📈 第2ステージ押し目チェッカー（ステージ理論準拠・注目セクター自動発掘版）")
+    st.set_page_config(page_title="第2ステージ押し目チェッカー v9（ステージ理論準拠・見やすいチャート版）", layout="wide")
+    st.title("📈 第2ステージ押し目チェッカー v9（ステージ理論準拠・注目セクター自動発掘版）")
     st.caption(
         "ウェインスタインの4ステージ理論（150日線≒30週線）とミネルヴィニの第2ステージ・トレンドテンプレート（50/150/200日線・傾き・52週位置）に準拠。"
-        "① 市場を選ぶ → ② 本格第2ステージ・予備軍セクターを自動発掘 → ③ 個別株の押し目を判定します。"
+        "① 市場を選ぶ → ② 本格第2ステージ・直前セクターを自動発掘 → ③ 個別株の押し目とリスクリワード比を判定します。"
     )
 
     default_tickers = "AAPL, NVDA, MSFT, WMT, COST, PG, AMZN, LLY, JPM, META, XOM"
@@ -1500,10 +1888,7 @@ def main() -> None:
     if "ticker_text_box" not in st.session_state:
         st.session_state["ticker_text_box"] = default_tickers
 
-    # =========================================================
-    # ステップ1 & 2：市場選択 → 第2ステージセクター自動ピックアップ → 検索実行
-    # =========================================================
-    st.subheader("🧭 ステップ1：市場と「第2ステージ中・なりかけセクター」から選ぶ")
+    st.subheader("🧭 ステップ1：市場と「第2ステージ中・入り直前セクター」から選ぶ")
 
     top_c1, top_c2, top_c3 = st.columns([1.2, 1.8, 1.5])
     with top_c1:
@@ -1520,10 +1905,9 @@ def main() -> None:
     hot_sectors = [s for s in sector_scan_results if s["priority"] <= 2]
     all_scanned_map = {s["sector"]: s for s in sector_scan_results}
 
-    # 第2ステージ中・なりかけセクターのピックアップカード表示
     if hot_sectors:
         st.success(
-            f"✨ **{market_key}で現在「第2ステージ定着中」または「入り直前（予備軍）」の注目セクター（{len(hot_sectors)}セクター）をピックアップしました！**"
+            f"✨ **{market_key}で現在「第2ステージ定着中」または「入り直前（あと一歩）」の注目セクター（{len(hot_sectors)}セクター）をピックアップしました！**"
         )
         badge_cols = st.columns(min(len(hot_sectors), 4))
         for idx, hs in enumerate(hot_sectors[:4]):
@@ -1600,7 +1984,7 @@ def main() -> None:
     if load_sector_btn and target_tickers_to_load:
         st.session_state["ticker_text_box"] = ", ".join(target_tickers_to_load)
 
-    # サイドバー（手動追加・パラメータ微調整用）
+    # サイドバー（手動追加・パラメータ微調整・チャート表示設定）
     with st.sidebar:
         st.header("カスタム入力・詳細パラメータ")
         tickers_input = st.text_area(
@@ -1611,6 +1995,19 @@ def main() -> None:
         run_sidebar_btn = st.button("入力欄のティッカーで再計算", use_container_width=True)
 
         st.divider()
+        st.subheader("📊 チャート表示設定")
+        chart_view_label = st.radio(
+            "表示期間",
+            options=["直近3か月（65日・押し目詳細）", "直近6か月（130日・標準）", "直近1年（250日・長期確認）"],
+            index=1,
+        )
+        chart_view_days = 65 if "65日" in chart_view_label else (130 if "130日" in chart_view_label else 250)
+        chart_style = st.radio("価格表示スタイル", options=["ローソク足", "終値ライン"], horizontal=True)
+        chart_show_ma = st.checkbox("移動平均線（20/50/150/200日）を表示", value=True)
+        chart_show_levels = st.checkbox("押し目ゾーン・山線・谷線・POC・逆指値を表示", value=True)
+
+        st.divider()
+        box_lookback = st.slider("ボックス算出期間（営業日）", min_value=20, max_value=120, value=35, step=5)
         valley_tol = st.slider("押し目ゾーン上限（谷線乖離 %）", min_value=1.0, max_value=15.0, value=5.0, step=0.5)
         near_tol = st.slider("「押し目に近い」判定上限（谷線乖離 %）", min_value=5.0, max_value=20.0, value=8.5, step=0.5)
         stop_buf = st.slider("谷線下の逆指値バッファ（%）", min_value=0.5, max_value=5.0, value=1.5, step=0.5)
@@ -1625,6 +2022,7 @@ def main() -> None:
             max_from_52w_high = st.slider("第2ステージ：52週高値からの最大下落幅（%）", min_value=15.0, max_value=35.0, value=25.0, step=5.0)
 
     cfg = CheckerConfig(
+        box_lookback=box_lookback,
         valley_tolerance_pct=valley_tol,
         near_pullback_pct=max(near_tol, valley_tol + 1.0),
         stop_buffer_pct=stop_buf,
@@ -1641,7 +2039,6 @@ def main() -> None:
         st.warning("ティッカーを入力してください。")
         return
 
-    # スライダーや設定変更時も自動で再計算されるよう設定シグネチャを保持
     current_sig = (tuple(tickers), override_bench.strip().upper(), cfg)
     prev_sig = st.session_state.get("last_run_sig")
 
@@ -1664,9 +2061,6 @@ def main() -> None:
 
     st.divider()
 
-    # =========================================================
-    # 分析結果表示（注目ピックアップ → 比較表 → 個別詳細カード）
-    # =========================================================
     st.subheader("🎯 初心者向け：今日の注目ピックアップ（優先度順）")
     sorted_by_priority = sorted(
         results,
@@ -1684,21 +2078,22 @@ def main() -> None:
                     f"**ステージ：** {item['stage_info']['badge']}",
                     f"**セクター内重要度：** {item['importance_badge']}",
                     f"**状態：** {item['beginner_status']}",
+                    f"**リスクリワード比（山線比）：** `{item['rr_ratio']:.2f} : 1`",
                     f"**次のアクション：** {item['beginner_next_step']}",
                 ])
                 st.info(pickup_md)
     else:
         st.info("現在、第2ステージ定着かつ「押し目ゾーン」「押し目近接」に入っている銘柄はありません。下の比較表でステージ達成数や押し目上限価格までの距離を確認しましょう。")
 
-    st.subheader("📊 分析結果一覧（ステージ理論達成度・重要度・押し目順位つき）")
+    st.subheader("📊 分析結果一覧（ステージ理論達成度・RR比・押し目順位つき）")
     status_filter = st.selectbox(
         "結果の絞り込みフィルター",
         options=[
             "すべて表示",
             "第2ステージ定着銘柄のみ（7/7条件クリア）",
-            "注目銘柄のみ（押し目・押し目近接・圧縮）",
+            "注目銘柄のみ（押し目・押し目近接・圧縮・直前）",
             "最有力・強い押し目のみ",
-            "👑⭐ セクター主力銘柄のみ（保有8%以上）",
+            "👑⭐ セクター主力銘柄のみ（ウェイト8%以上）",
         ],
         index=0,
     )
@@ -1706,11 +2101,11 @@ def main() -> None:
     filtered_results = sorted_by_priority
     if status_filter == "第2ステージ定着銘柄のみ（7/7条件クリア）":
         filtered_results = [r for r in filtered_results if r["is_stage2"]]
-    elif status_filter == "注目銘柄のみ（押し目・押し目近接・圧縮）":
+    elif status_filter == "注目銘柄のみ（押し目・押し目近接・圧縮・直前）":
         filtered_results = [r for r in filtered_results if r["beginner_priority"] <= 3]
     elif status_filter == "最有力・強い押し目のみ":
         filtered_results = [r for r in filtered_results if r["beginner_priority"] <= 2]
-    elif status_filter == "👑⭐ セクター主力銘柄のみ（保有8%以上）":
+    elif status_filter == "👑⭐ セクター主力銘柄のみ（ウェイト8%以上）":
         filtered_results = [r for r in filtered_results if (r["sector_weight_pct"] or 0.0) >= 8.0]
 
     if not filtered_results:
@@ -1720,20 +2115,23 @@ def main() -> None:
     summary_rows = []
     for r in filtered_results:
         si = r["stage_info"]
+        mkt = r["market"]
         summary_rows.append({
-            "市場": r["market"],
+            "市場": mkt,
             "銘柄": r["ticker"],
             "銘柄名": r["stock_name"],
             "セクター": r["sector"],
             "ステージ判定": si["badge"],
             "第2条件": f"{si['passed_count']}/{si['total_checks']}",
-            "セクター内重要度（保有目安）": r["importance_badge"],
-            "セクター内押し目順": f"{r['sector_pullback_rank']} / {r['sector_total_count']}位",
+            "重要度目安": r["importance_badge"],
+            "セクター押し目順": f"{r['sector_pullback_rank']}/{r['sector_total_count']}位",
             "初心者向け状態": r["beginner_status"],
             "次のアクション": r["beginner_next_step"],
-            "終値": round(r["last_close"], 2),
-            "押し目上限目安": round(r["pullback_target_price"], 2),
+            "終値": format_price(r["last_close"], mkt),
+            "押し目上限目安": format_price(r["pullback_target_price"], mkt, order_round="floor"),
             "谷線乖離(%)": round(r["dist_valley_pct"], 2),
+            "20日線比(%)": round(r["dist_sma20_pct"], 2),
+            "RR比(山線)": round(r["rr_ratio"], 2),
             "スコア": r["score"],
         })
     st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
@@ -1741,11 +2139,13 @@ def main() -> None:
     for idx, r in enumerate(filtered_results):
         st.divider()
         si = r["stage_info"]
+        mkt = r["market"]
         st.subheader(
-            f"[{r['market']}] {r['ticker']}（{r['stock_name']}）— {r['beginner_status']}"
+            f"[{mkt}] {r['ticker']}（{r['stock_name']}）— {r['beginner_status']}"
         )
         st.caption(
-            f"基準日: {r['last_date']} ｜ セクター: {r['sector']} ｜ ステージ: {r['stage_label']}（{si['passed_count']}/{si['total_checks']}） ｜ 重要度: {r['importance_badge']} ｜ スコア: {r['score']} / 100"
+            f"基準日: {r['last_date']} ｜ ボックス期間: {r['box_period']}（{r['box_lookback']}営業日） ｜ "
+            f"セクター: {r['sector']} ｜ 重要度: {r['importance_badge']}（出典: {r['weight_source']}） ｜ スコア: {r['score']} / 100"
         )
 
         if r["beginner_priority"] <= 2:
@@ -1762,29 +2162,46 @@ def main() -> None:
         with st.expander("📋 Gemini相談用テキストを確認・手動コピーする"):
             st.code(gemini_text, language="text")
 
-        c1, c2, c3, c4 = st.columns(4)
+        # 5列メトリクス（リスクリワード比・20日線乖離を追加）
+        c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric(
             "最新終値 / 押し目上限",
-            f"{r['last_close']:.2f}",
-            f"谷線 {r['valley_line']:.2f}（乖離 {r['dist_valley_pct']:+.2f}%）",
+            format_price(r["last_close"], mkt),
+            f"上限 {format_price(r['pullback_target_price'], mkt, 'floor')}（谷線 {r['dist_valley_pct']:+.1f}%）",
         )
-        c2.metric("20日線（SMA20）", f"{r['sma20']:.2f}", "上向き" if r["sma20_rising"] else "横ばい・下向き")
-        c3.metric("逆指値目安 / リスク", f"{r['stop_loss_price']:.2f}", f"{r['risk_pct']:+.2f}%")
+        c2.metric(
+            "20日線（短期目安）",
+            format_price(r["sma20"], mkt),
+            f"終値比 {r['dist_sma20_pct']:+.2f}% / {'上向き' if r['sma20_rising'] else '横ばい・下向き'}",
+        )
+        c3.metric(
+            "逆指値目安 / 損切り幅",
+            format_price(r["stop_loss_price"], mkt, "floor"),
+            f"{r['risk_pct']:+.2f}%",
+        )
         c4.metric(
+            "山線比 RR比 / 上値余地",
+            f"{r['rr_ratio']:.2f} : 1",
+            f"山線まで {r['upside_to_mountain_pct']:+.2f}%",
+        )
+        c5.metric(
             "ステージ理論達成度",
             f"{si['passed_count']} / {si['total_checks']} 項目",
-            "第2ステージ定着" if r["is_stage2"] else f"現在: {si['badge']}",
+            "第2ステージ定着" if r["is_stage2"] else si["badge"],
         )
 
+        if mkt == "日本株":
+            st.caption("※ 日本株の注文目安は1円未満を切り捨て表示しています。東証の呼値単位は銘柄区分・価格帯により異なるため、実発注時は証券会社の刻みに合わせて調整してください。")
+
         da = r["dist_analysis"]
-        col_left, col_mid, col_right = st.columns([1.2, 1.3, 1.1])
+        col_left, col_mid, col_right = st.columns([1.2, 1.35, 1.05])
         with col_left:
             st.markdown("**押し目・需給・補助指標**")
             st.write(f"- **総合判定：** {r['signal']}（{r['signal_reason']}）")
             st.write(f"- **反発サイン：** {r['rebound_detail']}")
             st.write(f"- **需給指標：** CMF20 = `{r['cmf']:+.3f}` / MFI14 = `{r['mfi']:.1f}` / OBV正規化 = `{r['obv_norm']:.1f}`")
             st.write(f"- **RSライン（補助）：** {r['rs_status']}（対 {r['bench_label']}）")
-            st.write(f"- **上値出来高比率：** 現在値超 `{r['above_vol_ratio']:.1f}%`（POC `{r['poc_price']:.2f}`）")
+            st.write(f"- **上値出来高比率：** 現在値超 `{r['above_vol_ratio']:.1f}%`（POC `{format_price(r['poc_price'], mkt)}`）")
 
         with col_mid:
             st.markdown("**ステージ理論チェック（ウェインスタイン＆ミネルヴィニ）**")
@@ -1803,10 +2220,14 @@ def main() -> None:
             if not da["danger_factors"] and not da["minor_notes"]:
                 st.success("高値圏での売り抜け警戒・特殊メモはありません。")
 
-        chart_df = r["history"][["Close", "SMA20", "SMA50", "SMA150", "SMA200"]].copy()
-        chart_df["PullbackUpper"] = r["pullback_target_price"]
-        chart_df["Valley"] = r["valley_line"]
-        st.line_chart(chart_df)
+        # 見やすい2段構成チャート描画
+        render_price_chart(
+            r,
+            view_days=chart_view_days,
+            chart_style=chart_style,
+            show_ma=chart_show_ma,
+            show_levels=chart_show_levels,
+        )
 
 
 if __name__ == "__main__":
