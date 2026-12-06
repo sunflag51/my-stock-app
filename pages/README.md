@@ -1,32 +1,25 @@
-# バフェット流・長期保有＆配当チェックツール（初心者向け）
+# バフェット流・長期保有＆配当チェッカー（GitHub + Streamlit / iPhone対応版）
 
-このフォルダーは、ウォーレン・バフェット氏の長期投資の視点（配当利回り、過去5年の年率上昇率CAGR、PER・PBRなどの割安さ目安）を初心者でも確認できるようにした独立プログラム一式です。
+GitHub と Streamlit Community Cloud にアップロードすることで、iPhone 17 の Safari からそのまま画面表示・操作できるようにした完全版プログラムです。
 既存のプログラムには一切手を加えず、このフォルダー単体で動作します。
 
 ## フォルダーの中身
-- `buffett_check.py` : 銘柄ごとの配当利回りや年率上昇率を表示するメインプログラム
-- `requirements.txt` : 必要なライブラリ一覧
-- `README.md` : 使い方ガイド（本書）
+- `app.py` : Streamlit 画面表示に対応したメインプログラム（iPhone 17 ブラウザ対応）
+- `requirements.txt` : Streamlit Cloud が自動で読み込むライブラリ一覧（`streamlit`, `yfinance`, `pandas`）
+- `README.md` : GitHub + Streamlit での公開手順ガイド
 
-## 使い方（3ステップ）
+## GitHub + Streamlit で iPhone 17 に表示する手順
 
 1. **ZIPを解凍する**
-   `buffett_longterm_checker.zip` を解凍し、`buffett_longterm_checker` フォルダーを分かりやすい場所（デスクトップやドキュメントなど）に置きます。
+   `buffett_longterm_streamlit_v2.zip` を解凍します。
 
-2. **必要なライブラリをインストールする（初回のみ）**
-   ターミナル（またはコマンドプロンプト）を開き、このフォルダーに移動して次を実行します。
-   ```bash
-   pip install -r requirements.txt
-   ```
+2. **GitHub にアップロードする**
+   GitHub のリポジトリ（新規リポジトリでも可）に、フォルダー内の **3ファイルすべて**（`app.py`、`requirements.txt`、`README.md`）をアップロード（コミット）します。
+   ※ フォルダーごとではなく、`app.py` と `requirements.txt` がリポジトリの一番上の階層（ルート）に並ぶように置くとスムーズです。
 
-3. **プログラムを実行する**
-   ```bash
-   python buffett_check.py
-   ```
+3. **Streamlit Community Cloud でアプリをデプロイ（または Reboot）する**
+   - Main file path に `app.py` を指定して Deploy します。
+   - すでに連携済みのリポジトリに上書きした場合は、画面右下の「Manage app」から **Reboot app** を押します。
 
-## 調べたい銘柄を変えるには
-`buffett_check.py` をメモ帳やエディタで開き、一番下にある `target_tickers` の中身を書き換えて保存してください。
-- 日本株の例: `"8058.T"`（三菱商事）、`"7974.T"`（任天堂）
-- 米国株の例: `"KO"`（コカ・コーラ）、`"AAPL"`（アップル）、`"NVDA"`（エヌビディア）
-
-※ 過去の年率上昇率や試算値は参考情報であり、将来の値上がりや配当を保証するものではありません。
+4. **iPhone 17 の Safari で開く**
+   発行された Streamlit の URL を iPhone 17 の Safari で開くと、銘柄入力欄と分析結果・グラフが表示されます。
